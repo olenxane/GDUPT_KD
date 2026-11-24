@@ -1,12 +1,16 @@
 package com.aggapp.app.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +20,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -29,10 +34,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -45,14 +52,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import coil.compose.AsyncImage
 import com.aggapp.app.ui.theme.Brand
+import com.aggapp.core.model.ExpressDetail
+import com.aggapp.core.model.ExpressItem
 import com.aggapp.core.model.ExpressStatus
+import com.aggapp.core.model.TrackPoint
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,6 +77,7 @@ import java.util.Locale
 /**
  * 快递页（第一期仅顺丰）：顶部渐变头部 + 运单号查询卡 + 驿站分组包裹列表
  */
+@OptIn(ExperimentalMaterial3Api::class) // ModalBottomSheet（详情弹窗）
 @Composable
 fun ExpressScreen(viewModel: ExpressViewModel = hiltViewModel()) {
     val ui by viewModel.ui.collectAsState()
@@ -313,11 +331,26 @@ fun ExpressScreen(viewModel: ExpressViewModel = hiltViewModel()) {
                                 } else {
                                     null
                                 },
+                                onClick = { viewModel.loadDetail(item) },
                             )
                         }
                     }
                     item { Spacer(Modifier.height(24.dp)) }
                 }
+            }
+        }
+
+        // ============ 详情弹窗（上游 v1.0.10：点击卡片懒加载 fetchDetail） ============
+        val detailItem = ui.detailFor
+        if (detailItem != null) {
+            ModalBottomSheet(onDismissRequest = viewModel::dismissDetail) {
+                ExpressDetailSheet(
+                    item = detailItem,
+                    detail = ui.detail,
+                    loading = ui.detailLoading,
+                    error = ui.detailError,
+                    onRetry = { viewModel.loadDetail(detailItem) },
+                )
             }
         }
     }
@@ -332,11 +365,15 @@ private fun ExpressItemRow(
     item: com.aggapp.core.model.ExpressItem,
     showLoginHint: Boolean = false,
     onRemove: (() -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
 ) {
     // 归一化：描述文本提取纯码（出示后N位），运单号回填视为无码
     val norm = PickupCodeNormalizer.normalize(item.pickupCode, item.trackingNo)
     Card(
-        Modifier.fillMaxWidth().padding(vertical = 5.dp),
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp)
+            .clickable(enabled = onClick != null) { onClick?.invoke() },
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -360,6 +397,7 @@ private fun ExpressItemRow(
                     Text(
                         when (item.status) {
                             ExpressStatus.WAIT_PICKUP -> "待取件"
+                            ExpressStatus.IN_TRANSIT -> "运输中"
                             ExpressStatus.PICKED -> "已取出"
                             ExpressStatus.TIMEOUT -> "超时"
                             ExpressStatus.UNKNOWN -> "未知"
@@ -462,3 +500,218 @@ private fun ExpressItemRow(
 
 private val timeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
 private fun fmtTime(ms: Long): String = timeFmt.format(Date(ms))
+
+/**
+ * 详情弹窗内容（上游 v1.0.10 移植）：商品图/平台色图标 + 商品名 + 单号（点击复制）+ 状态 +
+ * 收寄信息 + 轨迹时间线；加载中骨架屏，结果 120ms 淡入。
+ */
+@Composable
+private fun ExpressDetailSheet(
+    item: ExpressItem,
+    detail: ExpressDetail?,
+    loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val accent = Brand.PlatformColor[item.platform] ?: Brand.Primary
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+    ) {
+        // ===== 头部：商品图（无则平台色图标降级）+ 商品名 + 单号 + 状态 =====
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val img = detail?.goodsImage
+            if (img != null) {
+                AsyncImage(
+                    model = img,
+                    contentDescription = null,
+                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)),
+                    contentScale = ContentScale.Crop,
+                )
+            } else {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(accent.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        item.platform.label.first().toString(),
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = accent,
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    detail?.goodsName ?: item.summary ?: item.station,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                item.trackingNo?.takeIf { it.isNotBlank() }?.let {
+                    Text(
+                        it,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable {
+                            clipboard.setText(AnnotatedString(it))
+                        },
+                    )
+                }
+            }
+            detail?.statusDesc?.takeIf { it.isNotBlank() }?.let {
+                Box(
+                    Modifier
+                        .background(accent.copy(alpha = 0.12f), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                ) {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = accent)
+                }
+            }
+        }
+        // ===== 收寄信息行（含快递公司） =====
+        val extra = listOfNotNull(
+            detail?.courier?.takeIf { it.isNotBlank() }?.let { "快递 $it" },
+            detail?.fromTo,
+            detail?.sender?.let { "寄 $it" },
+            detail?.receiver?.let { "收 $it" },
+        ).joinToString("  ·  ")
+        if (extra.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                extra,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        HorizontalDivider()
+        Spacer(Modifier.height(12.dp))
+        when {
+            loading -> DetailSkeleton()
+            detail != null -> {
+                // 结果 120ms 淡入（弹窗内轻动效，不引入重组风暴）
+                val alpha = remember(detail) { Animatable(0f) }
+                LaunchedEffect(detail) { alpha.animateTo(1f, tween(120)) }
+                Column(Modifier.graphicsLayer { this.alpha = alpha.value }) {
+                    TrackTimeline(detail.tracks)
+                }
+            }
+            else -> Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    error ?: "暂无物流详情",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onRetry, shape = RoundedCornerShape(12.dp)) { Text("重试") }
+            }
+        }
+    }
+}
+
+/** 加载中骨架屏（轨迹区占位） */
+@Composable
+private fun DetailSkeleton() {
+    Column {
+        repeat(4) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(16.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            )
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+/** 物流轨迹时间线：首节点高亮，圆点 + 竖线连接，右侧节点名 + 时间 + 描述 */
+@Composable
+private fun TrackTimeline(tracks: List<TrackPoint>) {
+    if (tracks.isEmpty()) {
+        Text(
+            "暂无物流轨迹",
+            Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    Column {
+        tracks.forEachIndexed { index, t ->
+            Row(Modifier.height(IntrinsicSize.Min)) {
+                Column(Modifier.fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (index == 0) Brand.Primary
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                    )
+                    if (index != tracks.lastIndex) {
+                        Box(
+                            Modifier
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f).padding(bottom = if (index == tracks.lastIndex) 0.dp else 12.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            t.opName?.takeIf { it.isNotBlank() } ?: "物流更新",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (index == 0) FontWeight.Bold else FontWeight.Normal,
+                            color = if (index == 0) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        t.opTime?.takeIf { it.isNotBlank() }?.let {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    t.description?.takeIf { it.isNotBlank() }?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

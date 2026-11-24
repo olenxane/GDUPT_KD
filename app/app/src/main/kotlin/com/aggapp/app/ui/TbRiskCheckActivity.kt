@@ -37,6 +37,13 @@ class TbRiskCheckActivity : Activity() {
     private var done = false
     private var resultHeader: String? = null
     private var pollDeadline = 0L
+    /** 弹窗打开瞬间的 unb 基线值（上游 5b09716 移植）：防止 CookieManager 里残留的上一次
+     *  登录态 Cookie 直接自证成功（用户未验证就判过，落库旧账号凭据） */
+    private var baselineUnb: String? = null
+    /** 页面是否已跳离风控域：同账号二次验证时 unb 与基线相同不会"变化"，
+     *  只靠 Cookie 轮询判不出成功（上游 5b09716 同样问题在弹窗版卡死过），此为第二通路 */
+    private var pageLeftRisk = false
+    private var pollRuns = 0
 
     companion object {
         const val EXTRA_URL = "url"
@@ -51,18 +58,32 @@ class TbRiskCheckActivity : Activity() {
         var onResult: ((String?) -> Unit)? = null
     }
 
-    private fun hasLoginCookie(): String? {
+    private fun unbOf(ck: String): String? =
+        Regex("(?:^|; )unb=([^;]*)").find(ck)?.groupValues?.get(1)
+
+    /** 放行判定（上游 5b09716 移植）：返回 (Cookie 头, 通过原因) 或 null。
+     *  条件：cookie2 存在且 unb 为真实非空值，且满足以下之一——
+     *  ① unb 相对打开弹窗时的基线发生变化（新增或刷新）：常规首次/换号验证
+     *  ② 页面已跳离风控域到淘宝主站：同账号二次验证 unb 不变的兜底通路 */
+    private fun checkPass(): Pair<String, String>? {
         val ck = CookieManager.getInstance().getCookie(TAOBAO_HOME) ?: return null
-        return ck.takeIf { it.contains("cookie2=") && it.contains("unb=") }
+        val unb = unbOf(ck)
+        val hasCookie2 = Regex("(?:^|; )cookie2=").containsMatchIn(ck)
+        if (!hasCookie2 || unb.isNullOrBlank()) return null
+        return when {
+            unb != baselineUnb -> ck to "unb changed ${baselineUnb ?: "-"} -> $unb"
+            pageLeftRisk -> ck to "page left risk domain"
+            else -> null
+        }
     }
 
     private val poll = object : Runnable {
         override fun run() {
             if (done || isFinishing || isDestroyed) return
-            hasLoginCookie()?.let {
-                AppLog.d("TB", "risk check: login cookie detected")
+            checkPass()?.let { (header, why) ->
+                AppLog.d("TB", "risk check PASSED ($why)")
                 done = true
-                resultHeader = it
+                resultHeader = header
                 finish()
                 return
             }
@@ -70,6 +91,16 @@ class TbRiskCheckActivity : Activity() {
                 AppLog.w("TB", "risk check: poll timeout")
                 finish()
                 return
+            }
+            // 每 ~15s 记一次心跳（上游同款）：判不出放行时复盘能看到等待时长与各条件状态
+            if (++pollRuns % 12 == 1 && pollRuns > 1) {
+                val ck = CookieManager.getInstance().getCookie(TAOBAO_HOME) ?: ""
+                AppLog.d(
+                    "TB",
+                    "risk check waiting: poll#$pollRuns " +
+                        "cookie2=${Regex("(?:^|; )cookie2=").containsMatchIn(ck)} " +
+                        "unb=${unbOf(ck) ?: "-"} baseline=${baselineUnb ?: "-"} pageLeft=$pageLeftRisk",
+                )
             }
             handler.postDelayed(this, POLL_INTERVAL_MS)
         }
@@ -119,6 +150,9 @@ class TbRiskCheckActivity : Activity() {
         val preset = intent.getStringArrayListExtra(EXTRA_COOKIES).orEmpty()
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
+        // 预置 Cookie 之前记录 unb 基线：残留旧登录态的 unb 不能算验证成功
+        baselineUnb = unbOf(cm.getCookie(TAOBAO_HOME) ?: "")
+        AppLog.d("TB", "riskcheck baseline cookie: unb=${baselineUnb ?: "-"}")
 
         val webView = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -135,6 +169,10 @@ class TbRiskCheckActivity : Activity() {
 
                 override fun onPageFinished(view: WebView, u: String) {
                     AppLog.d("TB", "risk check page finish: ${u.take(120)}")
+                    // 跳离风控域（不落 login.m.taobao.com / 不含 /iv/ 风控路径）= 验证放行铁证
+                    if (!u.contains("login.m.taobao.com") && !u.contains("/iv/")) {
+                        pageLeftRisk = true
+                    }
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {

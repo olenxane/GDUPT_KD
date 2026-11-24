@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.aggapp.app.di.PlatformRegistry
 import com.aggapp.app.di.SessionRepository
 import com.aggapp.core.model.Credential
+import com.aggapp.core.model.ExpressDetail
 import com.aggapp.core.model.ExpressItem
 import com.aggapp.platform.api.AppLog
 import com.aggapp.core.model.ExpressStatus
@@ -34,6 +35,11 @@ data class ExpressUiState(
     val needSuffixFor: String? = null,                // 顺丰单号不在列表 → 需输入手机后4位
     val manualNos: Set<String> = emptySet(),          // 手动添加的运单号，卡片上可删除
     val manualAdding: Boolean = false,
+    // 详情弹窗（上游 v1.0.10：点击卡片懒加载 fetchDetail）
+    val detailFor: ExpressItem? = null,               // 弹窗对应的包裹（非 null 即弹出）
+    val detail: ExpressDetail? = null,
+    val detailLoading: Boolean = false,
+    val detailError: String? = null,
 )
 
 /** 驿站分组 */
@@ -675,6 +681,55 @@ class ExpressViewModel @Inject constructor(
         _ui.value = _ui.value.copy(needSuffixFor = null, searchNotice = null)
     }
 
+    /** 详情弹窗懒加载（上游 v1.0.10）：点击卡片触发对应平台 fetchDetail；不支持/失败降级提示 */
+    fun loadDetail(item: ExpressItem) {
+        _ui.value = _ui.value.copy(detailFor = item, detail = null, detailLoading = true, detailError = null)
+        viewModelScope.launch {
+            val cred = sessionRepo.credentials.value[item.platform]
+            if (cred == null) {
+                _ui.value = _ui.value.copy(
+                    detailLoading = false,
+                    detailError = "${platformLabel(item.platform)}未登录，无法查询详情",
+                )
+                return@launch
+            }
+            // 详情缓存：同单短时间复用，减少平台侧查询频率（防限频 54001）
+            val now = System.currentTimeMillis()
+            val cached = detailCache[item.id]
+            if (cached != null) {
+                val ttl = if (item.status == ExpressStatus.PICKED || item.status == ExpressStatus.TIMEOUT) {
+                    DETAIL_CACHE_TTL_TERMINAL
+                } else {
+                    DETAIL_CACHE_TTL_TRANSIT
+                }
+                if (now - cached.first < ttl) {
+                    _ui.value = _ui.value.copy(detailLoading = false, detail = cached.second)
+                    return@launch
+                }
+            }
+            try {
+                val d = adapters.getValue(item.platform).fetchDetail(cred, item)
+                if (d != null) detailCache[item.id] = now to d
+                _ui.value = _ui.value.copy(
+                    detailLoading = false,
+                    detail = d,
+                    detailError = if (d == null) "该包裹暂不支持物流详情" else null,
+                )
+            } catch (e: Exception) {
+                AppLog.e("Express", "detail ${item.trackingNo} 失败", e)
+                _ui.value = _ui.value.copy(detailLoading = false, detailError = "查询失败：${e.message}")
+            }
+        }
+    }
+
+    /** 关闭详情弹窗（清空懒加载状态） */
+    fun dismissDetail() {
+        _ui.value = _ui.value.copy(detailFor = null, detail = null, detailLoading = false, detailError = null)
+    }
+
+    /** 详情缓存：单号 → (时间戳, detail)。已签收单轨迹不再变化，缓存更久 */
+    private val detailCache = mutableMapOf<String, Pair<Long, ExpressDetail>>()
+
     fun clearSearch() {
         _ui.value = _ui.value.copy(searchResult = null, searchNotice = null, needSuffixFor = null)
     }
@@ -695,6 +750,10 @@ class ExpressViewModel @Inject constructor(
         const val KEY_MANUAL = "manual_waybills"
         const val MAX_MANUAL = 20
         const val MANUAL_STATION = "手动添加"
+
+        /** 详情缓存时长（上游 v1.0.10）：运输中 60s（轨迹会变），已签收/超时 24h（终态不变） */
+        const val DETAIL_CACHE_TTL_TRANSIT = 60_000L
+        const val DETAIL_CACHE_TTL_TERMINAL = 24 * 60 * 60 * 1000L
 
         /** 无码待取件互补查询顺序：淘宝优先（菜鸟系主渠道，multiOneSearch 轻量）、PDD 较重（54001 限频）靠后 */
         val FALLBACK_ORDER = listOf(Platform.TAOBAO, Platform.PDD, Platform.SF)
