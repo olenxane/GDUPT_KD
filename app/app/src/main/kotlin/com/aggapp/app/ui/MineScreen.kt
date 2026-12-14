@@ -194,40 +194,18 @@ fun MineScreen(vm: MineViewModel = hiltViewModel()) {
                 Platform.TAOBAO -> {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp)) {
-                            Text("淘宝（菜鸟驿站）· 短信登录", style = MaterialTheme.typography.titleMedium)
+                            Text("淘宝（菜鸟驿站）· WebView 登录", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "输入手机号获取短信验证码，协议直连登录",
+                                "在真实浏览器环境中完成官方登录页验证，登录态存活期显著长于协议登录",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Spacer(Modifier.height(8.dp))
-                            OutlinedTextField(
-                                value = phone,
-                                onValueChange = { phone = it },
-                                label = { Text("手机号") },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = smsCode,
-                                    onValueChange = { smsCode = it },
-                                    label = { Text("验证码") },
-                                    modifier = Modifier.weight(1f),
-                                    singleLine = true,
-                                )
-                                Button(
-                                    onClick = { vm.sendTaobaoSms(phone) },
-                                    enabled = !state.busy,
-                                ) { Text("获取验证码") }
-                            }
-                            Spacer(Modifier.height(8.dp))
                             Button(
-                                onClick = { vm.loginTaobao(smsCode) },
-                                enabled = !state.busy && state.smsSent && smsCode.isNotBlank(),
+                                onClick = { vm.startTaobaoWebviewLogin() },
+                                enabled = !state.busy,
                                 modifier = Modifier.fillMaxWidth(),
-                            ) { Text("登录") }
+                            ) { Text("打开淘宝登录页") }
                             LogoutRow(state.loginStates[Platform.TAOBAO]) { vm.logout(Platform.TAOBAO) }
                         }
                     }
@@ -421,77 +399,17 @@ fun MineScreen(vm: MineViewModel = hiltViewModel()) {
                 shape = RoundedCornerShape(12.dp),
             ) { Text(if (debuggable) "导出调试日志（操作/请求/登录态）" else "导出调试日志（登录态已脱敏）") }
 
-            // 淘宝多账号选择弹窗（手机号绑定多个淘宝账号，登录前需选择）
-            if (state.tbAccounts.isNotEmpty()) {
-                androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { vm.tbDismissAccountSelect() },
-                    confirmButton = {
-                        TextButton(onClick = { vm.tbDismissAccountSelect() }) { Text("取消") }
-                    },
-                    title = { Text("选择淘宝账号", Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center) },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                "该手机号绑定了多个账号，请选择要登录的账号",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            state.tbAccounts.forEach { acc ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { vm.tbSelectAccount(acc.uniqId) }
-                                        .padding(vertical = 10.dp, horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Text(
-                                        acc.nick.ifEmpty { "淘宝账号" },
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (acc.mostFrequent) {
-                                        Text(
-                                            "登录次数最多",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    } else if (acc.lastActiveTime.isNotEmpty()) {
-                                        Text(
-                                            "最近活跃 ${acc.lastActiveTime}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    },
-                )
-            }
-
-            // 淘宝 iv 风控验证（多账号/短信收尾命中 normal_validate_tpl 时拉起）：
-            // 2026-11-09 起改用 TbRiskCheckActivity（纯 View 原生 WebView）——
-            // 本设备 Compose AndroidView 内 WebView 不出帧，NC 风控 SDK 采不到渲染指纹
-            // 会永远停在「验证环境」；Activity 侧统一 LOGIN_UA 并开三方 Cookie，
-            // 检测到 cookie2/unb 后把 Cookie 头经静态回调回传给 tbRiskCheckPassed 收尾
-            state.tbRiskUrl?.let { riskUrl ->
+            // 淘宝真机 WebView 登录（2026-12-09 替代短信协议登录）：
+            // 纯 View 原生 Activity 承载官方 H5 登录页（Compose AndroidView 内 WebView 不出帧），
+            // 登录在真实浏览器环境完成（阿里安全 SDK 采真实指纹，会话按正常用户授信），
+            // 检测到 cookie2/unb 后把合并的 Cookie 头经静态回调回传 onTbWebviewLoginResult 收尾
+            if (state.tbWebviewLoginOpen) {
                 val ctx = androidx.compose.ui.platform.LocalContext.current
-                LaunchedEffect(riskUrl) {
-                    TbRiskCheckActivity.onResult = { ck ->
-                        if (ck == null) vm.tbDismissRiskCheck() else vm.tbRiskCheckPassed(ck)
+                LaunchedEffect(Unit) {
+                    TbWebviewLoginActivity.onResult = { ck ->
+                        vm.onTbWebviewLoginResult(ck)
                     }
-                    ctx.startActivity(
-                        android.content.Intent(ctx, TbRiskCheckActivity::class.java).apply {
-                            putExtra(TbRiskCheckActivity.EXTRA_URL, riskUrl)
-                            putExtra(TbRiskCheckActivity.EXTRA_UA, state.tbRiskUa)
-                            putStringArrayListExtra(
-                                TbRiskCheckActivity.EXTRA_COOKIES,
-                                ArrayList(state.tbWebviewCookies.map { "${it.first}\n${it.second}" }),
-                            )
-                        },
-                    )
+                    ctx.startActivity(android.content.Intent(ctx, TbWebviewLoginActivity::class.java))
                 }
             }
 

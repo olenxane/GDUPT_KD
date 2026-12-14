@@ -23,7 +23,7 @@ import javax.inject.Inject
 data class MineUiState(
     val loginStates: Map<Platform, PlatformLoginState> = emptyMap(),
     val message: String? = null,          // 操作结果提示（Toast/内联）
-    val smsSent: Boolean = false,         // 淘宝验证码已发送
+    val smsSent: Boolean = false,         // （已废弃：淘宝短信协议登录 2026-12-09 移除，字段保留兼容）
     val busy: Boolean = false,
     // ---- 京东短信验证码登录（prepare → 滑块 WebView 截 vt → sendSms → verify）----
     val jdCaptchaUrl: String? = null,     // 非空时弹出滑块验证 WebView
@@ -40,17 +40,13 @@ data class MineUiState(
     val pddQuiz: com.aggapp.platform.pdd.PddQrClient.QuizQuestion? = null, // type=101 知识验证题（原生弹窗作答）
     val pddQuizOrder: Int = 1,            // challenge_verify 的 question_order_number，提交后 +1
     val pddQuizMsg: String? = null,       // 答题反馈（答错提示等）
-    // ---- 淘宝多账号选择（手机号绑定多个淘宝账号时，原生弹窗选择后收尾登录）----
-    val tbAccounts: List<com.aggapp.platform.taobao.TbAccountOption> = emptyList(),
-    // ---- 淘宝 iv 风控页（多账号收尾命中风控时，WebView 弹窗内手动过风控）----
-    val tbRiskUrl: String? = null,
-    val tbRiskUa: String? = null,                  // 协议端登录 UA（风控 WebView 必须一致）
-    val tbWebviewCookies: List<Pair<String, String>> = emptyList(), // (url, setCookie串) 预置注入
+    // ---- 淘宝真机 WebView 登录（2026-12-09 替代短信协议登录：协议会话被风控秒级销毁）----
+    val tbWebviewLoginOpen: Boolean = false,   // true 时拉起 TbWebviewLoginActivity
 )
 
 /**
  * 「我的」页 VM：
- * - 淘宝：短信协议登录（sendSmsCode → loginWithSmsCode）
+ * - 淘宝：真机 WebView 登录官方 H5 页（2026-12-09 替代短信协议登录——协议会话被风控秒级销毁）
  * - 京东：手机号+短信验证码协议直连登录（prepare→滑块 WebView 截 vt→sendSms→verify）；兜底粘贴 pt_key/pin
  * - 顺丰：短信验证码登录官方小程序链路（发码前过极验 v4 滑块拿 gt 四件套；登录态 suuid → 静态段永久本地出码，sf.md §2.5）；兜底粘贴 YJY-Auth
  * - 拼多多：扫码登录（AUTH_LOGIN 二维码存相册→拼多多 App 相册识别；54002 二次验证 Text 原生输码/其余 WebView 官方页；不踢 App 下线）
@@ -69,9 +65,6 @@ class MineViewModel @Inject constructor(
 
     private val _state = MutableStateFlow(MineUiState())
     val state: StateFlow<MineUiState> = _state.asStateFlow()
-
-    /** 淘宝协议登录的中间态（adapter 单例内暂存，这里只记录已发送） */
-    private var smsPhone: String = ""
 
     /** 顺丰短信登录的中间态手机号（会话 suuid 由 adapter 单例内暂存） */
     private var sfPhone: String = ""
@@ -106,24 +99,10 @@ class MineViewModel @Inject constructor(
         }
     }
 
-    // ---------- 淘宝：短信登录 ----------
-
-    fun sendTaobaoSms(phone: String) {
-        if (phone.length != 11) {
-            _state.value = _state.value.copy(message = "请输入 11 位手机号")
-            return
-        }
-        smsPhone = phone
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, message = null)
-            try {
-                adapters.getValue(Platform.TAOBAO).sendSmsCode(phone)
-                _state.value = _state.value.copy(busy = false, smsSent = true, message = "验证码已发送")
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(busy = false, message = "发送失败：${e.message}")
-            }
-        }
-    }
+    // ---------- 淘宝：短信协议登录已移除（2026-12-09） ----------
+    // 背景：阿里风控对零指纹协议登录会话的宽限期从天级压缩到秒级，
+    // cookie2/unb 落地后 mtop 即刻 SESSION_EXPIRED，协议层无解。
+    // 登录改走 startTaobaoWebviewLogin → TbWebviewLoginActivity（真机 WebView 官方 H5 页）。
 
     // ---------- 拼多多：扫码登录（2026-09-29 全链逆向，54002 二次验证自动分派；短信登录已移除——会踢 App 下线）----------
 
@@ -403,118 +382,36 @@ class MineViewModel @Inject constructor(
         )
     }
 
-    fun loginTaobao(smsCode: String) {
-        if (smsPhone.isEmpty()) {
-            _state.value = _state.value.copy(message = "请先获取验证码")
+    // ---------- 淘宝：真机 WebView 登录（2026-12-09 替代短信协议登录） ----------
+
+    /** 打开淘宝 WebView 登录弹窗（state 驱动，MineScreen 拉起 TbWebviewLoginActivity） */
+    fun startTaobaoWebviewLogin() {
+        _state.value = _state.value.copy(tbWebviewLoginOpen = true)
+    }
+
+    /** WebView 登录完成（cookie2/unb 已出现）：mtop 探测验证登录态真实可用后落库 */
+    fun onTbWebviewLoginResult(webviewCookieHeader: String?) {
+        _state.value = _state.value.copy(tbWebviewLoginOpen = false)
+        if (webviewCookieHeader == null) {
+            _state.value = _state.value.copy(message = "已取消登录")
             return
         }
         viewModelScope.launch {
             _state.value = _state.value.copy(busy = true, message = null)
             try {
                 val adapter = adapters.getValue(Platform.TAOBAO) as com.aggapp.platform.taobao.TaobaoAdapter
-                when (val r = adapter.smsLogin(smsPhone, smsCode)) {
-                    is com.aggapp.platform.taobao.TaobaoAdapter.SmsLoginResult.Done -> {
-                        session.upsert(r.cred)
-                        _state.value = _state.value.copy(busy = false, message = "淘宝登录成功")
-                        refreshLoginStates()
-                    }
-                    is com.aggapp.platform.taobao.TaobaoAdapter.SmsLoginResult.NeedSelect -> {
-                        // 手机号绑定多个淘宝账号：弹原生选择弹窗，选中后 tbSelectAccount 收尾
-                        _state.value = _state.value.copy(busy = false, tbAccounts = r.accounts)
-                    }
-                    is com.aggapp.platform.taobao.TaobaoAdapter.SmsLoginResult.RiskCheck ->
-                        enterTbRiskCheck(r.url)
-                }
-            } catch (e: Exception) {
-                AppLog.e("AggApp", "taobao login failed", e)
-                _state.value = _state.value.copy(busy = false, message = "登录失败：${e.message}")
-            }
-        }
-    }
-
-    /** 用户在弹窗中选中账号：continue.htm 收尾落登录态；命中 iv 风控页 → 弹 WebView 手动过 */
-    private var lastTbUniqId: String = ""
-
-    fun tbSelectAccount(uniqId: String) {
-        lastTbUniqId = uniqId
-        attemptSelectAccount()
-    }
-
-    private fun attemptSelectAccount() {
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, message = null)
-            try {
-                val adapter = adapters.getValue(Platform.TAOBAO) as com.aggapp.platform.taobao.TaobaoAdapter
-                when (val r = adapter.selectAccount(lastTbUniqId)) {
-                    is com.aggapp.platform.taobao.TaobaoAdapter.SelectResult.Done -> {
-                        session.upsert(r.cred)
-                        _state.value = _state.value.copy(
-                            busy = false, tbAccounts = emptyList(), tbRiskUrl = null,
-                            tbRiskUa = null, tbWebviewCookies = emptyList(), message = "淘宝登录成功",
-                        )
-                        refreshLoginStates()
-                    }
-                    is com.aggapp.platform.taobao.TaobaoAdapter.SelectResult.RiskCheck ->
-                        enterTbRiskCheck(r.url)
-                }
-            } catch (e: Exception) {
-                AppLog.e("AggApp", "taobao selectAccount failed", e)
-                _state.value = _state.value.copy(
-                    busy = false, tbAccounts = emptyList(), tbRiskUrl = null,
-                    tbRiskUa = null, message = "账号登录失败：${e.message}（可重新发送验证码）",
-                )
-            }
-        }
-    }
-
-    /** 进入淘宝 iv 风控/身份验证流程：WebView 弹窗打开验证页，预置会话 Cookie；
-     *  用户放行后（WebView 出现 cookie2/unb）tbRiskCheckPassed 合并 Cookie 收尾 */
-    private fun enterTbRiskCheck(url: String) {
-        val adapter = adapters.getValue(Platform.TAOBAO) as com.aggapp.platform.taobao.TaobaoAdapter
-        val header = adapter.loginCookieHeader
-        val cookies = header.split("; ").filter { it.contains("=") }
-            .map { "https://www.taobao.com/" to "$it; Domain=.taobao.com; Path=/" }
-        _state.value = _state.value.copy(
-            busy = false, tbAccounts = emptyList(), tbRiskUrl = url,
-            tbRiskUa = adapter.loginWebviewUa, tbWebviewCookies = cookies,
-        )
-    }
-
-    /** 风控 WebView 检测到放行（出现 cookie2/unb 登录态 Cookie）→ 合并 Cookie 直接收尾
-     *  （登录已在 WebView 内完成，contextToken 已消费，不能重试 selectAccount） */
-    fun tbRiskCheckPassed(webviewCookieHeader: String) {
-        // 同步置空 tbRiskUrl（上游 5b09716）：防并发/重复收尾调用二次进入 launch
-        if (!_state.value.tbRiskUrl.isNullOrEmpty()) {
-            _state.value = _state.value.copy(tbRiskUrl = null)
-        } else return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, message = null)
-            try {
-                val adapter = adapters.getValue(Platform.TAOBAO) as com.aggapp.platform.taobao.TaobaoAdapter
-                val cred = adapter.completeRiskCheck(webviewCookieHeader)
+                val cred = adapter.completeWebviewLogin(webviewCookieHeader)
                 session.upsert(cred)
-                _state.value = _state.value.copy(
-                    busy = false, tbRiskUrl = null, tbRiskUa = null, tbWebviewCookies = emptyList(), message = "淘宝登录成功",
-                )
+                _state.value = _state.value.copy(busy = false, message = "淘宝登录成功")
                 refreshLoginStates()
             } catch (e: Exception) {
-                AppLog.e("AggApp", "taobao risk check complete failed", e)
+                AppLog.e("AggApp", "taobao webview login complete failed", e)
                 _state.value = _state.value.copy(
-                    busy = false, tbRiskUrl = null, tbRiskUa = null, tbWebviewCookies = emptyList(),
-                    message = "淘宝登录失败：${e.message}（可重新发送验证码）",
+                    busy = false,
+                    message = "淘宝登录失败：${e.message}",
                 )
             }
         }
-    }
-
-    /** 关闭风控 WebView 弹窗（放弃本次登录） */
-    fun tbDismissRiskCheck() {
-        _state.value = _state.value.copy(tbRiskUrl = null, tbRiskUa = null, tbWebviewCookies = emptyList(), message = "已取消，可重新发送验证码")
-    }
-
-    /** 关闭多账号选择弹窗（取消登录） */
-    fun tbDismissAccountSelect() {
-        _state.value = _state.value.copy(tbAccounts = emptyList(), message = "已取消，可重新发送验证码")
     }
 
     // ---------- 京东：短信验证码登录（主链路，jd.md §2.2.2）----------

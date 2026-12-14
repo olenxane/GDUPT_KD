@@ -389,6 +389,9 @@ fun WebViewLoginDialog(
                 }
                 // 清掉残留 cookie（如上次验证种下的失效 PDDAccessToken），否则弹窗打开即误判"已登录"秒退。
                 // removeAllCookies 是异步的：必须在回调里再 loadUrl/启动轮询，否则会带着旧 Cookie 先加载。
+                // ⚠️ removeAllCookies 是 App 级全清：淘宝 WebView 登录（2026-12-09）态同样存于 CookieManager，
+                //   走本弹窗的 PDD 二次验证会把淘宝会话一并清掉——目前 PDD 验证页只在登录时短暂出现，影响可接受；
+                //   若后续淘宝凭据莫名失效，优先怀疑此处（需改为按域逐个过期）。
                 if (clearCookies) {
                     cookieManager.removeAllCookies {
                         cookieManager.flush()

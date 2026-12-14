@@ -31,12 +31,13 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 淘宝（菜鸟驿站）适配器 —— 协议真实实现（docs/platform/taobao/taobao.md v1.1）。
+ * 淘宝（菜鸟驿站）适配器 —— mtop 协议直调 + 真机 WebView 登录。
  *
- * 登录（§3.4 纯协议短信登录，参考 taobao/js/protocol_login.js）：
- *   GET havanaone/login/login.htm（取 _csrf + 种 Cookie）→ POST sendSms.do（拿 smsToken）
- *   → POST sms/login.do → Set-Cookie 落全套登录态（含 httpOnly cookie2/unb/skt）。
- *   ua / umidToken 传空串即可，无 baxia 反爬；send 与 login 必须同会话（本单例内存暂存会话态）。
+ * 登录（2026-12-09 改造）：真机 WebView 打开官方 H5 登录页（TbWebviewLoginActivity），
+ *   用户在真实浏览器环境完成短信验证/风控，收割 .taobao.com 全量 Cookie 后
+ *   completeWebviewLogin 探测落库。原短信协议登录（§3.4）已移除——阿里风控对零指纹
+ *   协议会话宽限期从天级压缩到秒级（cookie2/unb 落地后 mtop 即刻 SESSION_EXPIRED），
+ *   协议层无解（详见 2026-12-08 调试日志复盘）。
  *
  * mtop 直调（§5.2/§5.4/§7，参考 taobao/js/fetch_idcode.js）：
  *   sign = MD5(token & t & appKey & data)，token 取 _m_h5_tk 下划线前 32 位，appKey=12574478；
@@ -48,7 +49,9 @@ import javax.inject.Singleton
 @Singleton
 class TaobaoAdapter @Inject constructor() : PlatformAdapter, CredentialRefresher {
     override val platform = Platform.TAOBAO
-    override val loginMode = LoginMode.PHONE_CODE
+    // 2026-12-09：短信协议登录被风控定向收紧（零指纹客户端会话创建后秒级 SESSION_EXPIRED），
+    // 登录改走真机 WebView 官方 H5 页（TbWebviewLoginActivity）；协议链路类保留作参考但不再接线
+    override val loginMode = LoginMode.WEBVIEW
 
     override fun latestCredential(cred: Credential): Credential? =
         mtop.rotatedCookie(cred)?.let { cred.copy(token = it) }
@@ -62,118 +65,41 @@ class TaobaoAdapter @Inject constructor() : PlatformAdapter, CredentialRefresher
 
     private val mtop = TaobaoMtopClient(http)
 
-    /** 短信登录会话（_csrf + smsToken + 会话 Cookie），sendSmsCode 建立后由 loginWithSmsCode 消费 */
-    @Volatile
-    private var loginSession: TaobaoLoginClient? = null
-
-    /** 调试导出：淘宝短信登录链路中间态（未发起时明确标注） */
-    fun debugSessionDump(): String {
-        val s = loginSession ?: return "loginSession=null（本次启动尚未发起淘宝短信登录）"
-        return s.debugDump()
-    }
-
-    /** 短信验证码登录结果：直接成功（Done）或多账号需选择（NeedSelect） */
-    sealed class SmsLoginResult {
-        data class Done(val cred: Credential) : SmsLoginResult()
-        data class NeedSelect(val accounts: List<TbAccountOption>) : SmsLoginResult()
-        data class RiskCheck(val url: String) : SmsLoginResult()
-    }
-
-    /** 短信验证码登录：多账号返回 NeedSelect；命中身份验证页返回 RiskCheck（会话保留，WebView 收尾） */
-    suspend fun smsLogin(phone: String, smsCode: String): SmsLoginResult {
-        val session = loginSession
-            ?: throw PlatformError.ParseFailed(Platform.TAOBAO, "请先调用 sendSmsCode 发送验证码")
-        pendingPhone = phone
-        return when (val out = session.login(phone, smsCode)) {
-            is SmsLoginOutcome.Done -> {
-                loginSession = null
-                SmsLoginResult.Done(buildSmsCredential(out.cookies, phone))
-            }
-            is SmsLoginOutcome.NeedSelectAccount ->
-                SmsLoginResult.NeedSelect(out.accounts)
-            // 会话保留：用户在 WebView 过完身份验证后 completeRiskCheck 合并收尾
-            is SmsLoginOutcome.RiskCheck ->
-                SmsLoginResult.RiskCheck(out.url)
-        }
-    }
-
-    /** 待选账号列表（UI 弹原生选择弹窗用；无多账号会话时空列表） */
-    val pendingAccounts: List<TbAccountOption>
-        get() = loginSession?.pendingAccounts.orEmpty()
-
-    /** 用户选中账号后收尾结果：登录态落地（Done）或需过 iv 风控页（RiskCheck，WebView 弹窗） */
-    sealed class SelectResult {
-        data class Done(val cred: Credential) : SelectResult()
-        data class RiskCheck(val url: String) : SelectResult()
-    }
-
-    /** 用户选中账号后收尾：continue.htm 落最终登录态 Cookie → Credential；命中风控页返回 RiskCheck */
-    suspend fun selectAccount(uniqId: String): SelectResult {
-        val session = loginSession
-            ?: throw PlatformError.ParseFailed(Platform.TAOBAO, "登录会话已失效，请重新发送验证码")
-        return when (val out = session.selectAccount(uniqId)) {
-            is SelectOutcome.Done -> {
-                loginSession = null
-                SelectResult.Done(buildSmsCredential(out.cookies, pendingPhone))
-            }
-            // 风控页：会话保留（returnUrl/uniqId 有效），用户过完风控后重试 selectAccount 即可落地
-            is SelectOutcome.RiskCheck -> SelectResult.RiskCheck(out.url)
-        }
-    }
-
-    /** 当前登录会话 Cookie 头（风控 WebView 预置注入用，保持服务端会话上下文） */
-    val loginCookieHeader: String
-        get() = loginSession?.cookieHeader().orEmpty()
-
-    /** 协议端登录 UA（TaobaoLoginClient.LOGIN_UA）：风控 WebView 必须与其一致，
-     *  否则 htoken 绑定的环境指纹矛盾，验证页反复判环境异常（2026-11-09） */
-    val loginWebviewUa: String
-        get() = TaobaoLoginClient.LOGIN_UA
+    /** 调试导出：协议登录链路已移除（2026-12-09），保留本节占位说明 */
+    fun debugSessionDump(): String =
+        "短信协议登录链路已于 2026-12-09 移除（风控对零指纹会话秒级销毁），现走真机 WebView 登录，无协议中间态"
 
     /**
-     * 风控/身份验证 WebView 放行后收尾：用户已在 WebView 内完成登录（页面跳到淘宝首页），
-     * 把 WebView Cookie（含 cookie2/unb 等登录态，getCookie 可读 httpOnly）合并进会话存储
-     * 并组装 Credential。contextToken 已消费，不能重试 selectAccount。
-     *
-     * 收尾加固（上游 v1.0.10）：Cookie 合并后先做 mtop 轻量探测（getTimeStamp）验证登录态
-     * 真实可用，防止 WebView 侧误判（如 Cookie 未真正刷新/残留旧会话）导致落库一个不能用凭据。
+     * 真机 WebView 登录收尾（2026-12-09 新链路）：TbWebviewLoginActivity 已在真实 WebView
+     * 环境中完成官方 H5 登录并收割 .taobao.com 全量 Cookie。这里组装 Credential 并做
+     * mtop 轻量探测（getTimeStamp）验证登录态真实可用——cookie2/unb 在但会话无效时
+     * （NeedRelogin）不落库，防止把死凭据当登录成功。
      */
-    suspend fun completeRiskCheck(webviewCookieHeader: String): Credential {
-        val session = loginSession
-            ?: run {
-                AppLog.e("TB", "riskcheck complete: loginSession already null (context consumed/expired)")
-                throw PlatformError.ParseFailed(Platform.TAOBAO, "登录会话已失效，请重新发送验证码")
-            }
-        val cookies = session.mergeWebviewCookies(webviewCookieHeader)
+    suspend fun completeWebviewLogin(webviewCookieHeader: String): Credential {
+        val cookies = TaobaoCookieStore.parse(webviewCookieHeader)
         if (cookies["cookie2"].isNullOrBlank() || cookies["unb"].isNullOrBlank()) {
-            AppLog.e("TB", "riskcheck complete: cookie missing after merge | cookies=${cookies.header()}")
+            AppLog.e("TB", "webview login complete: cookie missing | len=${webviewCookieHeader.length}")
             throw PlatformError.ParseFailed(
                 Platform.TAOBAO,
-                "风控放行后 Cookie 仍缺 cookie2/unb | cookies=${cookies.names()}",
+                "WebView 登录后 Cookie 缺 cookie2/unb，请在弹窗中完成登录",
             )
         }
-        val cred = buildSmsCredential(cookies, pendingPhone)
-        // 真实可用性探测：unb/cookie2 在但会话可能仍无效，探测失败（NeedRelogin）说明
-        // WebView 未真正完成验证，不能把无效凭据当登录成功落库
+        val cred = buildSmsCredential(cookies, "")
         val alive = try {
             mtop.request(cred, API_ALIVE_PROBE, "1.0", "{}")
             true
         } catch (e: PlatformError.NeedRelogin) {
             false
         }
-        AppLog.d("TB", "riskcheck complete: unb=${cookies["unb"]} probe(alive)=$alive")
+        AppLog.d("TB", "webview login complete: unb=${cookies["unb"]} probe(alive)=$alive")
         if (!alive) {
             throw PlatformError.ParseFailed(
                 Platform.TAOBAO,
-                "风控放行后登录态探测失败（cookie2/unb 已落地但会话无效），请在弹窗中重新完成验证",
+                "登录态探测失败（cookie2/unb 已落地但会话无效），请重试",
             )
         }
-        loginSession = null
         return cred
     }
-
-    /** 登录成功的手机号（selectAccount 时补 extra.mobile 用） */
-    private var pendingPhone: String = ""
 
     /** 凭据组装：全量 Cookie 存 token；extra 落 unb/_m_h5_tk/tracknick/mobile（§3.3 字段表） */
     private fun buildSmsCredential(cookies: TaobaoCookieStore, phone: String): Credential = Credential(
@@ -188,30 +114,17 @@ class TaobaoAdapter @Inject constructor() : PlatformAdapter, CredentialRefresher
         capturedAt = System.currentTimeMillis(),
     )
 
-    /** 发送短信验证码：§3.4 步骤 1+2（GET login.htm 取 _csrf → POST sendSms.do），会话态暂存单例内存 */
+    /** 协议短信登录已移除（2026-12-09，风控秒级销毁零指纹会话）：loginMode 为 WEBVIEW，接口方法不再接线 */
     override suspend fun sendSmsCode(phone: String) {
-        val client = TaobaoLoginClient(http)
-        client.openLoginPage()
-        client.sendSms(phone)
-        loginSession = client
+        throw PlatformError.ParseFailed(Platform.TAOBAO, "淘宝已改用 WebView 登录，请从登录页进入")
     }
 
-    /** 接口方法兜底实现：多账号/风控时抛错引导走 UI 弹窗流程 */
+    /** 同上：协议短信登录已移除 */
     override suspend fun loginWithSmsCode(phone: String, smsCode: String): Credential {
-        return when (val r = smsLogin(phone, smsCode)) {
-            is SmsLoginResult.Done -> r.cred
-            is SmsLoginResult.NeedSelect -> throw PlatformError.ParseFailed(
-                Platform.TAOBAO,
-                "该手机号绑定多个账号，请在弹窗中选择账号登录",
-            )
-            is SmsLoginResult.RiskCheck -> throw PlatformError.ParseFailed(
-                Platform.TAOBAO,
-                "淘宝要求身份验证，请在弹窗中完成安全验证",
-            )
-        }
+        throw PlatformError.ParseFailed(Platform.TAOBAO, "淘宝已改用 WebView 登录，请从登录页进入")
     }
 
-    /** WebView 登录兜底入口（loginMode 实际为 PHONE_CODE，协议登录优先） */
+    /** WebView 登录入口：官方 H5 登录页（与 TbWebviewLoginActivity.LOGIN_URL 一致） */
     override fun loginUrl(): String = "https://login.m.taobao.com/login.htm"
 
     /** WebView 兜底登录判定（§3.3 幂等规则）：cookie2 与 unb 同时非空 → 登录成功 */
